@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "voxtral_quant.h"
 
 /* ========================================================================
  * Model Constants
@@ -55,28 +56,35 @@
 
 typedef struct {
     /* Attention weights (all have biases except wk) */
-    float *wq_weight;        /* [2048, 1280] - f32 (NULL if bf16) */
+    float *wq_weight;        /* [2048, 1280] - f32 (NULL if bf16/q4) */
     uint16_t *wq_weight_bf16;/* [2048, 1280] - bf16 mmap direct */
+    vox_q4_block_t *wq_weight_q4; /* [2048, 1280] - Q4 (NULL if bf16) */
     float *wq_bias;          /* [2048] */
-    float *wk_weight;        /* [2048, 1280] - f32 (NULL if bf16) */
+    float *wk_weight;        /* [2048, 1280] - f32 (NULL if bf16/q4) */
     uint16_t *wk_weight_bf16;/* [2048, 1280] - bf16 mmap direct */
+    vox_q4_block_t *wk_weight_q4; /* [2048, 1280] - Q4 (NULL if bf16) */
     /* wk has NO bias */
-    float *wv_weight;        /* [2048, 1280] - f32 (NULL if bf16) */
+    float *wv_weight;        /* [2048, 1280] - f32 (NULL if bf16/q4) */
     uint16_t *wv_weight_bf16;/* [2048, 1280] - bf16 mmap direct */
+    vox_q4_block_t *wv_weight_q4; /* [2048, 1280] - Q4 (NULL if bf16) */
     float *wv_bias;          /* [2048] */
-    float *wo_weight;        /* [1280, 2048] - f32 (NULL if bf16) */
+    float *wo_weight;        /* [1280, 2048] - f32 (NULL if bf16/q4) */
     uint16_t *wo_weight_bf16;/* [1280, 2048] - bf16 mmap direct */
+    vox_q4_block_t *wo_weight_q4; /* [1280, 2048] - Q4 (NULL if bf16) */
     float *wo_bias;          /* [1280] */
     float *attention_norm;   /* [1280] */
 
     /* Feed-forward (w1, w3 have no bias, w2 has bias) */
-    float *w1_weight;        /* [5120, 1280] gate - f32 (NULL if bf16) */
+    float *w1_weight;        /* [5120, 1280] gate - f32 (NULL if bf16/q4) */
     uint16_t *w1_weight_bf16;/* [5120, 1280] - bf16 mmap direct */
-    float *w2_weight;        /* [1280, 5120] down - f32 (NULL if bf16) */
+    vox_q4_block_t *w1_weight_q4; /* [5120, 1280] - Q4 (NULL if bf16) */
+    float *w2_weight;        /* [1280, 5120] down - f32 (NULL if bf16/q4) */
     uint16_t *w2_weight_bf16;/* [1280, 5120] - bf16 mmap direct */
+    vox_q4_block_t *w2_weight_q4; /* [1280, 5120] - Q4 (NULL if bf16) */
     float *w2_bias;          /* [1280] */
-    float *w3_weight;        /* [5120, 1280] up - f32 (NULL if bf16) */
+    float *w3_weight;        /* [5120, 1280] up - f32 (NULL if bf16/q4) */
     uint16_t *w3_weight_bf16;/* [5120, 1280] - bf16 mmap direct */
+    vox_q4_block_t *w3_weight_q4; /* [5120, 1280] - Q4 (NULL if bf16) */
     float *ffn_norm;         /* [1280] */
 } vox_enc_layer_t;
 
@@ -104,30 +112,38 @@ typedef struct {
     float *ada_norm_up;      /* [3072, 32] Linear(32->3072) */
 
     /* Attention (no biases in decoder) */
-    float *wq_weight;        /* [4096, 3072] - f32 (NULL if bf16) */
+    float *wq_weight;        /* [4096, 3072] - f32 (NULL if bf16/q4) */
     uint16_t *wq_weight_bf16;/* [4096, 3072] - bf16 mmap direct */
-    float *wk_weight;        /* [1024, 3072] - f32 (NULL if bf16) */
+    vox_q4_block_t *wq_weight_q4; /* [4096, 3072] - Q4 (NULL if bf16) */
+    float *wk_weight;        /* [1024, 3072] - f32 (NULL if bf16/q4) */
     uint16_t *wk_weight_bf16;/* [1024, 3072] - bf16 mmap direct */
-    float *wv_weight;        /* [1024, 3072] - f32 (NULL if bf16) */
+    vox_q4_block_t *wk_weight_q4; /* [1024, 3072] - Q4 (NULL if bf16) */
+    float *wv_weight;        /* [1024, 3072] - f32 (NULL if bf16/q4) */
     uint16_t *wv_weight_bf16;/* [1024, 3072] - bf16 mmap direct */
-    float *wo_weight;        /* [3072, 4096] - f32 (NULL if bf16) */
+    vox_q4_block_t *wv_weight_q4; /* [1024, 3072] - Q4 (NULL if bf16) */
+    float *wo_weight;        /* [3072, 4096] - f32 (NULL if bf16/q4) */
     uint16_t *wo_weight_bf16;/* [3072, 4096] - bf16 mmap direct */
+    vox_q4_block_t *wo_weight_q4; /* [3072, 4096] - Q4 (NULL if bf16) */
     float *attention_norm;   /* [3072] */
 
     /* Feed-forward */
-    float *w1_weight;        /* [9216, 3072] gate - f32 (NULL if bf16) */
+    float *w1_weight;        /* [9216, 3072] gate - f32 (NULL if bf16/q4) */
     uint16_t *w1_weight_bf16;/* [9216, 3072] - bf16 mmap direct */
-    float *w2_weight;        /* [3072, 9216] down - f32 (NULL if bf16) */
+    vox_q4_block_t *w1_weight_q4; /* [9216, 3072] - Q4 (NULL if bf16) */
+    float *w2_weight;        /* [3072, 9216] down - f32 (NULL if bf16/q4) */
     uint16_t *w2_weight_bf16;/* [3072, 9216] - bf16 mmap direct */
-    float *w3_weight;        /* [9216, 3072] up - f32 (NULL if bf16) */
+    vox_q4_block_t *w2_weight_q4; /* [3072, 9216] - Q4 (NULL if bf16) */
+    float *w3_weight;        /* [9216, 3072] up - f32 (NULL if bf16/q4) */
     uint16_t *w3_weight_bf16;/* [9216, 3072] - bf16 mmap direct */
+    vox_q4_block_t *w3_weight_q4; /* [9216, 3072] - Q4 (NULL if bf16) */
     float *ffn_norm;         /* [3072] */
 } vox_dec_layer_t;
 
 typedef struct {
     /* Token embeddings (shared with output projection) */
-    float *tok_embeddings;   /* [131072, 3072] - f32 (NULL if bf16) */
+    float *tok_embeddings;   /* [131072, 3072] - f32 (NULL if bf16/q4) */
     uint16_t *tok_embeddings_bf16; /* [131072, 3072] - bf16 mmap direct */
+    vox_q4_block_t *tok_embeddings_q4; /* [131072, 3072] - Q4 (NULL if bf16) */
 
     /* Transformer layers */
     vox_dec_layer_t layers[VOX_DEC_LAYERS];
@@ -141,10 +157,12 @@ typedef struct {
  * ======================================================================== */
 
 typedef struct {
-    float *linear0_weight;   /* [3072, 5120] - f32 (NULL if bf16) */
+    float *linear0_weight;   /* [3072, 5120] - f32 (NULL if bf16/q4) */
     uint16_t *linear0_weight_bf16; /* [3072, 5120] - bf16 mmap direct */
-    float *linear1_weight;   /* [3072, 3072] - f32 (NULL if bf16) */
+    vox_q4_block_t *linear0_weight_q4; /* [3072, 5120] - Q4 (NULL if bf16) */
+    float *linear1_weight;   /* [3072, 3072] - f32 (NULL if bf16/q4) */
     uint16_t *linear1_weight_bf16; /* [3072, 3072] - bf16 mmap direct */
+    vox_q4_block_t *linear1_weight_q4; /* [3072, 3072] - Q4 (NULL if bf16) */
 } vox_adapter_t;
 
 /* ========================================================================
@@ -179,6 +197,10 @@ typedef struct {
 
     /* BF16 direct mmap mode (weights stay as bf16, convert on-the-fly) */
     int use_bf16;
+
+    /* Q4 mode (weights quantized to 4-bit, TL NEON GEMV for single-token) */
+    int use_q4;
+    void *q4file;            /* vox_q4_file_t* (kept open for mmap lifetime) */
 
     /* Encoder KV cache (rolling: compacted at window=750) */
     float *enc_kv_cache_k;    /* [ENC_LAYERS, max_seq, enc_kv_dim] */

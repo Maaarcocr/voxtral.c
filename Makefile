@@ -10,7 +10,7 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 # Source files
-SRCS = voxtral.c voxtral_kernels.c voxtral_audio.c voxtral_encoder.c voxtral_decoder.c voxtral_tokenizer.c voxtral_safetensors.c
+SRCS = voxtral.c voxtral_kernels.c voxtral_audio.c voxtral_encoder.c voxtral_decoder.c voxtral_tokenizer.c voxtral_safetensors.c voxtral_quant.c
 OBJS = $(SRCS:.c=.o)
 MAIN = main.c
 TARGET = voxtral
@@ -18,7 +18,7 @@ TARGET = voxtral
 # Debug build flags
 DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 
-.PHONY: all clean debug info help blas mps inspect test
+.PHONY: all clean debug info help blas mps inspect test quantize
 
 # Default: show available targets
 all: help
@@ -28,6 +28,7 @@ help:
 	@echo ""
 	@echo "Choose a backend:"
 	@echo "  make blas     - With BLAS acceleration (Accelerate/OpenBLAS)"
+	@echo "  make quantize - Build Q4 weight quantization tool (requires blas first)"
 ifeq ($(UNAME_S),Darwin)
 ifeq ($(UNAME_M),arm64)
 	@echo "  make mps      - Apple Silicon with Metal GPU (fastest)"
@@ -117,6 +118,20 @@ inspect: inspect_weights.o voxtral_safetensors.o
 	$(CC) $(CFLAGS) -o inspect_weights $^ $(LDFLAGS)
 
 # =============================================================================
+# Q4 quantization tool
+# Usage: make quantize && ./quantize voxtral-model voxtral-model-q4
+# =============================================================================
+ifeq ($(UNAME_S),Darwin)
+quantize: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DACCELERATE_NEW_LAPACK
+quantize: LDFLAGS += -framework Accelerate
+else
+quantize: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas
+quantize: LDFLAGS += -lopenblas
+endif
+quantize: quantize.o voxtral_quant.o voxtral_safetensors.o
+	$(CC) $(CFLAGS) -o quantize $^ $(LDFLAGS)
+
+# =============================================================================
 # Test
 # =============================================================================
 test:
@@ -126,7 +141,7 @@ test:
 # Utilities
 # =============================================================================
 clean:
-	rm -f $(OBJS) *.mps.o voxtral_metal.o main.o inspect_weights.o $(TARGET) inspect_weights
+	rm -f $(OBJS) *.mps.o voxtral_metal.o main.o inspect_weights.o quantize.o $(TARGET) inspect_weights quantize
 	rm -f voxtral_shaders_source.h
 
 info:
@@ -146,13 +161,15 @@ endif
 # =============================================================================
 # Dependencies
 # =============================================================================
-voxtral.o: voxtral.c voxtral.h voxtral_kernels.h voxtral_safetensors.h voxtral_audio.h voxtral_tokenizer.h
+voxtral.o: voxtral.c voxtral.h voxtral_kernels.h voxtral_quant.h voxtral_safetensors.h voxtral_audio.h voxtral_tokenizer.h
 voxtral_kernels.o: voxtral_kernels.c voxtral_kernels.h
 voxtral_audio.o: voxtral_audio.c voxtral_audio.h
-voxtral_encoder.o: voxtral_encoder.c voxtral.h voxtral_kernels.h voxtral_safetensors.h
-voxtral_decoder.o: voxtral_decoder.c voxtral.h voxtral_kernels.h voxtral_safetensors.h
+voxtral_encoder.o: voxtral_encoder.c voxtral.h voxtral_kernels.h voxtral_quant.h voxtral_safetensors.h
+voxtral_decoder.o: voxtral_decoder.c voxtral.h voxtral_kernels.h voxtral_quant.h voxtral_safetensors.h
 voxtral_tokenizer.o: voxtral_tokenizer.c voxtral_tokenizer.h
 voxtral_safetensors.o: voxtral_safetensors.c voxtral_safetensors.h
+voxtral_quant.o: voxtral_quant.c voxtral_quant.h
+quantize.o: quantize.c voxtral_quant.h voxtral_safetensors.h
 main.o: main.c voxtral.h voxtral_kernels.h voxtral_mic.h
 voxtral_mic_macos.o: voxtral_mic_macos.c voxtral_mic.h
 inspect_weights.o: inspect_weights.c voxtral_safetensors.h

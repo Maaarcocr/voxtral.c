@@ -14,6 +14,7 @@
 
 #include "voxtral.h"
 #include "voxtral_kernels.h"
+#include "voxtral_quant.h"
 #include "voxtral_safetensors.h"
 #ifdef USE_METAL
 #include "voxtral_metal.h"
@@ -116,6 +117,73 @@ int vox_encoder_load(vox_encoder_t *enc, safetensors_file_t *sf) {
     return 0;
 }
 
+/* Load large encoder weights from Q4 file; small tensors from safetensors. */
+int vox_encoder_load_q4(vox_encoder_t *enc, vox_q4_file_t *q4f,
+                        safetensors_file_t *sf) {
+    char name[512];
+    const char *lp = ENC_PREFIX ".transformer.layers";
+
+    /* Conv stem always stays f32 (small, conv weights not quantized) */
+    snprintf(name, sizeof(name), "%s.conv_layers.0.conv.weight", ENC_PREFIX);
+    enc->conv0_weight = load_f32(sf, name);
+    snprintf(name, sizeof(name), "%s.conv_layers.0.conv.bias", ENC_PREFIX);
+    enc->conv0_bias = load_f32(sf, name);
+    snprintf(name, sizeof(name), "%s.conv_layers.1.conv.weight", ENC_PREFIX);
+    enc->conv1_weight = load_f32(sf, name);
+    snprintf(name, sizeof(name), "%s.conv_layers.1.conv.bias", ENC_PREFIX);
+    enc->conv1_bias = load_f32(sf, name);
+    if (!enc->conv0_weight || !enc->conv1_weight) return -1;
+
+    for (int i = 0; i < VOX_ENC_LAYERS; i++) {
+        vox_enc_layer_t *l = &enc->layers[i];
+
+        /* Large matmul weights from Q4 */
+        snprintf(name, sizeof(name), "%s.%d.attention.wq.weight", lp, i);
+        l->wq_weight_q4 = vox_q4_find(q4f, name);
+        snprintf(name, sizeof(name), "%s.%d.attention.wk.weight", lp, i);
+        l->wk_weight_q4 = vox_q4_find(q4f, name);
+        snprintf(name, sizeof(name), "%s.%d.attention.wv.weight", lp, i);
+        l->wv_weight_q4 = vox_q4_find(q4f, name);
+        snprintf(name, sizeof(name), "%s.%d.attention.wo.weight", lp, i);
+        l->wo_weight_q4 = vox_q4_find(q4f, name);
+        snprintf(name, sizeof(name), "%s.%d.feed_forward.w1.weight", lp, i);
+        l->w1_weight_q4 = vox_q4_find(q4f, name);
+        snprintf(name, sizeof(name), "%s.%d.feed_forward.w2.weight", lp, i);
+        l->w2_weight_q4 = vox_q4_find(q4f, name);
+        snprintf(name, sizeof(name), "%s.%d.feed_forward.w3.weight", lp, i);
+        l->w3_weight_q4 = vox_q4_find(q4f, name);
+
+        /* Small tensors (biases, norms) from safetensors */
+        snprintf(name, sizeof(name), "%s.%d.attention.wq.bias", lp, i);
+        l->wq_bias = load_f32(sf, name);
+        snprintf(name, sizeof(name), "%s.%d.attention.wv.bias", lp, i);
+        l->wv_bias = load_f32(sf, name);
+        snprintf(name, sizeof(name), "%s.%d.attention.wo.bias", lp, i);
+        l->wo_bias = load_f32(sf, name);
+        snprintf(name, sizeof(name), "%s.%d.attention_norm.weight", lp, i);
+        l->attention_norm = load_f32(sf, name);
+        snprintf(name, sizeof(name), "%s.%d.feed_forward.w2.bias", lp, i);
+        l->w2_bias = load_f32(sf, name);
+        snprintf(name, sizeof(name), "%s.%d.ffn_norm.weight", lp, i);
+        l->ffn_norm = load_f32(sf, name);
+
+        if (!l->wq_weight_q4 || !l->wk_weight_q4 ||
+            !l->wv_weight_q4 || !l->wo_weight_q4 ||
+            !l->w1_weight_q4 || !l->w2_weight_q4 || !l->w3_weight_q4) {
+            fprintf(stderr, "encoder q4: failed to load layer %d\n", i);
+            return -1;
+        }
+
+        if (vox_verbose >= 2)
+            fprintf(stderr, "  Encoder Q4 layer %d/%d loaded\n", i + 1, VOX_ENC_LAYERS);
+    }
+
+    snprintf(name, sizeof(name), "%s.transformer.norm.weight", ENC_PREFIX);
+    enc->norm = load_f32(sf, name);
+    if (!enc->norm) return -1;
+    return 0;
+}
+
 /* ========================================================================
  * Forward Pass
  * ======================================================================== */
@@ -206,29 +274,31 @@ float *vox_encoder_forward(vox_ctx_t *ctx, const float *mel,
         /* ---- Self-attention ---- */
         vox_rms_norm(x_norm, x, l->attention_norm, seq_len, dim, VOX_ENC_NORM_EPS);
 
-        /* Q, K, V projections (bf16 weights, f32 biases) */
+        /* Q, K, V projections (wq and wv have biases, wk does not) */
 #ifdef USE_METAL
-        if (vox_metal_available()) {
+        if (!ctx->use_q4 && vox_metal_available()) {
             vox_metal_fused_qkv_bf16(seq_len, dim, x_norm,
                                       l->wq_weight_bf16, qkv_dim,
                                       l->wk_weight_bf16, qkv_dim,
                                       l->wv_weight_bf16, qkv_dim,
                                       q, k, v);
-            /* Add biases on CPU (wq has bias, wk has NO bias, wv has bias) */
             for (int s = 0; s < seq_len; s++) {
                 for (int j = 0; j < qkv_dim; j++) {
                     q[s * qkv_dim + j] += l->wq_bias[j];
                     v[s * qkv_dim + j] += l->wv_bias[j];
                 }
             }
-        } else {
+        } else
 #endif
+        if (ctx->use_q4) {
+            vox_linear_q4(q, x_norm, l->wq_weight_q4, l->wq_bias, seq_len, dim, qkv_dim);
+            vox_linear_nobias_q4(k, x_norm, l->wk_weight_q4, seq_len, dim, qkv_dim);
+            vox_linear_q4(v, x_norm, l->wv_weight_q4, l->wv_bias, seq_len, dim, qkv_dim);
+        } else {
             vox_linear_bf16(q, x_norm, l->wq_weight_bf16, l->wq_bias, seq_len, dim, qkv_dim);
             vox_linear_nobias_bf16(k, x_norm, l->wk_weight_bf16, seq_len, dim, qkv_dim);
             vox_linear_bf16(v, x_norm, l->wv_weight_bf16, l->wv_bias, seq_len, dim, qkv_dim);
-#ifdef USE_METAL
         }
-#endif
 
         /* Apply RoPE to Q and K */
         vox_apply_rope(q, rope_freqs, seq_len, n_heads, head_dim);
@@ -237,7 +307,7 @@ float *vox_encoder_forward(vox_ctx_t *ctx, const float *mel,
         /* Causal attention with sliding window */
         float scale = 1.0f / sqrtf((float)head_dim);
 #ifdef USE_METAL
-        if (vox_metal_available()) {
+        if (!ctx->use_q4 && vox_metal_available()) {
             vox_metal_encoder_attention(attn_out, q, k, v,
                                          seq_len, seq_len, n_heads, VOX_ENC_KV_HEADS,
                                          head_dim, scale, VOX_ENC_WINDOW, 0);
@@ -251,45 +321,51 @@ float *vox_encoder_forward(vox_ctx_t *ctx, const float *mel,
 #endif
 
         /* Output projection + residual */
-#ifdef USE_METAL
-        if (vox_metal_available()) {
-            vox_metal_sgemm_bf16(seq_len, dim, qkv_dim, attn_out,
-                                   l->wo_weight_bf16, proj_out);
-            /* Add wo bias on CPU */
-            for (int s = 0; s < seq_len; s++)
-                for (int j = 0; j < dim; j++)
-                    proj_out[s * dim + j] += l->wo_bias[j];
+        if (ctx->use_q4) {
+            vox_linear_q4(proj_out, attn_out, l->wo_weight_q4, l->wo_bias, seq_len, qkv_dim, dim);
         } else {
+#ifdef USE_METAL
+            if (vox_metal_available()) {
+                vox_metal_sgemm_bf16(seq_len, dim, qkv_dim, attn_out,
+                                       l->wo_weight_bf16, proj_out);
+                for (int s = 0; s < seq_len; s++)
+                    for (int j = 0; j < dim; j++)
+                        proj_out[s * dim + j] += l->wo_bias[j];
+            } else
 #endif
             vox_linear_bf16(proj_out, attn_out, l->wo_weight_bf16, l->wo_bias, seq_len, qkv_dim, dim);
-#ifdef USE_METAL
         }
-#endif
         vox_add_inplace(x, proj_out, seq_len * dim);
 
         /* ---- FFN ---- */
         vox_rms_norm(x_norm, x, l->ffn_norm, seq_len, dim, VOX_ENC_NORM_EPS);
 
         /* SwiGLU: gate = silu(w1(x)), up = w3(x), ffn = w2(gate * up) + bias */
-#ifdef USE_METAL
-        if (vox_metal_available()) {
-            vox_metal_fused_ffn_bf16(seq_len, dim, hidden, x_norm,
-                                      l->w1_weight_bf16, l->w3_weight_bf16,
-                                      l->w2_weight_bf16, ffn_out);
-            /* Add w2 bias on CPU */
-            for (int s = 0; s < seq_len; s++)
-                for (int j = 0; j < dim; j++)
-                    ffn_out[s * dim + j] += l->w2_bias[j];
-        } else {
-#endif
-            vox_linear_nobias_bf16(gate, x_norm, l->w1_weight_bf16, seq_len, dim, hidden);
+        if (ctx->use_q4) {
+            vox_linear_nobias_q4(gate, x_norm, l->w1_weight_q4, seq_len, dim, hidden);
             vox_silu(gate, seq_len * hidden);
-            vox_linear_nobias_bf16(up, x_norm, l->w3_weight_bf16, seq_len, dim, hidden);
+            vox_linear_nobias_q4(up, x_norm, l->w3_weight_q4, seq_len, dim, hidden);
             vox_mul_inplace(gate, up, seq_len * hidden);
-            vox_linear_bf16(ffn_out, gate, l->w2_weight_bf16, l->w2_bias, seq_len, hidden, dim);
+            vox_linear_q4(ffn_out, gate, l->w2_weight_q4, l->w2_bias, seq_len, hidden, dim);
+        } else {
 #ifdef USE_METAL
-        }
+            if (vox_metal_available()) {
+                vox_metal_fused_ffn_bf16(seq_len, dim, hidden, x_norm,
+                                          l->w1_weight_bf16, l->w3_weight_bf16,
+                                          l->w2_weight_bf16, ffn_out);
+                for (int s = 0; s < seq_len; s++)
+                    for (int j = 0; j < dim; j++)
+                        ffn_out[s * dim + j] += l->w2_bias[j];
+            } else
 #endif
+            {
+                vox_linear_nobias_bf16(gate, x_norm, l->w1_weight_bf16, seq_len, dim, hidden);
+                vox_silu(gate, seq_len * hidden);
+                vox_linear_nobias_bf16(up, x_norm, l->w3_weight_bf16, seq_len, dim, hidden);
+                vox_mul_inplace(gate, up, seq_len * hidden);
+                vox_linear_bf16(ffn_out, gate, l->w2_weight_bf16, l->w2_bias, seq_len, hidden, dim);
+            }
+        }
 
         /* Residual */
         vox_add_inplace(x, ffn_out, seq_len * dim);
@@ -524,27 +600,29 @@ float *vox_encoder_forward_incremental(vox_ctx_t *ctx, const float *x_new,
 
         /* Q, K, V projections on new positions only */
 #ifdef USE_METAL
-        if (vox_metal_available()) {
+        if (!ctx->use_q4 && vox_metal_available()) {
             vox_metal_fused_qkv_bf16(new_len, dim, x_norm,
                                       l->wq_weight_bf16, qkv_dim,
                                       l->wk_weight_bf16, qkv_dim,
                                       l->wv_weight_bf16, qkv_dim,
                                       q, k, v);
-            /* Add biases (wq has bias, wk has NO bias, wv has bias) */
             for (int s = 0; s < new_len; s++) {
                 for (int j = 0; j < qkv_dim; j++) {
                     q[s * qkv_dim + j] += l->wq_bias[j];
                     v[s * qkv_dim + j] += l->wv_bias[j];
                 }
             }
-        } else {
+        } else
 #endif
+        if (ctx->use_q4) {
+            vox_linear_q4(q, x_norm, l->wq_weight_q4, l->wq_bias, new_len, dim, qkv_dim);
+            vox_linear_nobias_q4(k, x_norm, l->wk_weight_q4, new_len, dim, qkv_dim);
+            vox_linear_q4(v, x_norm, l->wv_weight_q4, l->wv_bias, new_len, dim, qkv_dim);
+        } else {
             vox_linear_bf16(q, x_norm, l->wq_weight_bf16, l->wq_bias, new_len, dim, qkv_dim);
             vox_linear_nobias_bf16(k, x_norm, l->wk_weight_bf16, new_len, dim, qkv_dim);
             vox_linear_bf16(v, x_norm, l->wv_weight_bf16, l->wv_bias, new_len, dim, qkv_dim);
-#ifdef USE_METAL
         }
-#endif
 
         /* Apply RoPE to Q and K */
         vox_apply_rope(q, rope_freqs, new_len, n_heads, head_dim);
@@ -565,7 +643,7 @@ float *vox_encoder_forward_incremental(vox_ctx_t *ctx, const float *x_new,
         float scale = 1.0f / sqrtf((float)head_dim);
 
 #ifdef USE_METAL
-        if (vox_metal_available()) {
+        if (!ctx->use_q4 && vox_metal_available()) {
             vox_metal_encoder_attention(attn_out, q, full_k, full_v,
                                          new_len, total_kv, n_heads, VOX_ENC_KV_HEADS,
                                          head_dim, scale, VOX_ENC_WINDOW, cache_len);
@@ -579,44 +657,50 @@ float *vox_encoder_forward_incremental(vox_ctx_t *ctx, const float *x_new,
 #endif
 
         /* Output projection + residual */
-#ifdef USE_METAL
-        if (vox_metal_available()) {
-            vox_metal_sgemm_bf16(new_len, dim, qkv_dim, attn_out,
-                                   l->wo_weight_bf16, proj_out);
-            /* Add wo bias on CPU */
-            for (int s = 0; s < new_len; s++)
-                for (int j = 0; j < dim; j++)
-                    proj_out[s * dim + j] += l->wo_bias[j];
+        if (ctx->use_q4) {
+            vox_linear_q4(proj_out, attn_out, l->wo_weight_q4, l->wo_bias, new_len, qkv_dim, dim);
         } else {
+#ifdef USE_METAL
+            if (vox_metal_available()) {
+                vox_metal_sgemm_bf16(new_len, dim, qkv_dim, attn_out,
+                                       l->wo_weight_bf16, proj_out);
+                for (int s = 0; s < new_len; s++)
+                    for (int j = 0; j < dim; j++)
+                        proj_out[s * dim + j] += l->wo_bias[j];
+            } else
 #endif
             vox_linear_bf16(proj_out, attn_out, l->wo_weight_bf16, l->wo_bias, new_len, qkv_dim, dim);
-#ifdef USE_METAL
         }
-#endif
         vox_add_inplace(x, proj_out, new_len * dim);
 
         /* ---- FFN ---- */
         vox_rms_norm(x_norm, x, l->ffn_norm, new_len, dim, VOX_ENC_NORM_EPS);
 
-#ifdef USE_METAL
-        if (vox_metal_available()) {
-            vox_metal_fused_ffn_bf16(new_len, dim, hidden, x_norm,
-                                      l->w1_weight_bf16, l->w3_weight_bf16,
-                                      l->w2_weight_bf16, ffn_out);
-            /* Add w2 bias on CPU */
-            for (int s = 0; s < new_len; s++)
-                for (int j = 0; j < dim; j++)
-                    ffn_out[s * dim + j] += l->w2_bias[j];
-        } else {
-#endif
-            vox_linear_nobias_bf16(gate, x_norm, l->w1_weight_bf16, new_len, dim, hidden);
+        if (ctx->use_q4) {
+            vox_linear_nobias_q4(gate, x_norm, l->w1_weight_q4, new_len, dim, hidden);
             vox_silu(gate, new_len * hidden);
-            vox_linear_nobias_bf16(up, x_norm, l->w3_weight_bf16, new_len, dim, hidden);
+            vox_linear_nobias_q4(up, x_norm, l->w3_weight_q4, new_len, dim, hidden);
             vox_mul_inplace(gate, up, new_len * hidden);
-            vox_linear_bf16(ffn_out, gate, l->w2_weight_bf16, l->w2_bias, new_len, hidden, dim);
+            vox_linear_q4(ffn_out, gate, l->w2_weight_q4, l->w2_bias, new_len, hidden, dim);
+        } else {
 #ifdef USE_METAL
-        }
+            if (vox_metal_available()) {
+                vox_metal_fused_ffn_bf16(new_len, dim, hidden, x_norm,
+                                          l->w1_weight_bf16, l->w3_weight_bf16,
+                                          l->w2_weight_bf16, ffn_out);
+                for (int s = 0; s < new_len; s++)
+                    for (int j = 0; j < dim; j++)
+                        ffn_out[s * dim + j] += l->w2_bias[j];
+            } else
 #endif
+            {
+                vox_linear_nobias_bf16(gate, x_norm, l->w1_weight_bf16, new_len, dim, hidden);
+                vox_silu(gate, new_len * hidden);
+                vox_linear_nobias_bf16(up, x_norm, l->w3_weight_bf16, new_len, dim, hidden);
+                vox_mul_inplace(gate, up, new_len * hidden);
+                vox_linear_bf16(ffn_out, gate, l->w2_weight_bf16, l->w2_bias, new_len, hidden, dim);
+            }
+        }
 
         /* Residual */
         vox_add_inplace(x, ffn_out, new_len * dim);
@@ -660,11 +744,17 @@ float *vox_adapter_forward(vox_ctx_t *ctx, const float *enc_out,
 
     /* Linear(5120 -> 3072) -> GELU -> Linear(3072 -> 3072) */
     float *mid = (float *)malloc(ds_len * VOX_DEC_DIM * sizeof(float));
-    vox_linear_nobias_bf16(mid, ds, ctx->adapter.linear0_weight_bf16, ds_len, ds_dim, VOX_DEC_DIM);
+    if (ctx->use_q4)
+        vox_linear_nobias_q4(mid, ds, ctx->adapter.linear0_weight_q4, ds_len, ds_dim, VOX_DEC_DIM);
+    else
+        vox_linear_nobias_bf16(mid, ds, ctx->adapter.linear0_weight_bf16, ds_len, ds_dim, VOX_DEC_DIM);
     vox_gelu(mid, ds_len * VOX_DEC_DIM);
 
     float *out = (float *)malloc(ds_len * VOX_DEC_DIM * sizeof(float));
-    vox_linear_nobias_bf16(out, mid, ctx->adapter.linear1_weight_bf16, ds_len, VOX_DEC_DIM, VOX_DEC_DIM);
+    if (ctx->use_q4)
+        vox_linear_nobias_q4(out, mid, ctx->adapter.linear1_weight_q4, ds_len, VOX_DEC_DIM, VOX_DEC_DIM);
+    else
+        vox_linear_nobias_bf16(out, mid, ctx->adapter.linear1_weight_bf16, ds_len, VOX_DEC_DIM, VOX_DEC_DIM);
 
     free(ds);
     free(mid);

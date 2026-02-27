@@ -7,6 +7,7 @@
 
 #include "voxtral.h"
 #include "voxtral_kernels.h"
+#include "voxtral_quant.h"
 #include "voxtral_safetensors.h"
 #include "voxtral_audio.h"
 #include "voxtral_tokenizer.h"
@@ -85,6 +86,8 @@ static void vox_update_time_conditioning(vox_ctx_t *ctx) {
 
 extern int vox_encoder_load(vox_encoder_t *enc, safetensors_file_t *sf);
 extern int vox_decoder_load(vox_decoder_t *dec, safetensors_file_t *sf);
+extern int vox_encoder_load_q4(vox_encoder_t *enc, vox_q4_file_t *q4f, safetensors_file_t *sf);
+extern int vox_decoder_load_q4(vox_decoder_t *dec, vox_q4_file_t *q4f, safetensors_file_t *sf);
 
 /* ========================================================================
  * Adapter Weight Loading
@@ -106,6 +109,19 @@ static int vox_adapter_load(vox_adapter_t *adapter, safetensors_file_t *sf) {
         "mm_streams_embeddings.embedding_module.audio_language_projection.2.weight");
 
     if (!adapter->linear0_weight_bf16 || !adapter->linear1_weight_bf16) return -1;
+    return 0;
+}
+
+static int vox_adapter_load_q4(vox_adapter_t *adapter, vox_q4_file_t *q4f) {
+    adapter->linear0_weight_q4 = vox_q4_find(q4f,
+        "mm_streams_embeddings.embedding_module.audio_language_projection.0.weight");
+    adapter->linear1_weight_q4 = vox_q4_find(q4f,
+        "mm_streams_embeddings.embedding_module.audio_language_projection.2.weight");
+
+    if (!adapter->linear0_weight_q4 || !adapter->linear1_weight_q4) {
+        fprintf(stderr, "adapter q4: weights not found\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -137,24 +153,53 @@ vox_ctx_t *vox_load(const char *model_dir) {
     }
     ctx->safetensors = sf;
 
+    /* Check for Q4 quantized weight file */
+    char q4_path[1024];
+    snprintf(q4_path, sizeof(q4_path), "%s/consolidated.q4", model_dir);
+
+    vox_q4_file_t *q4f = vox_q4_open(q4_path);
+    if (q4f) {
+        ctx->use_q4 = 1;
+        ctx->q4file = q4f;
+        if (vox_verbose >= 1)
+            fprintf(stderr, "Q4 weights found — loading quantized model\n");
+    }
+
     if (vox_verbose >= 1)
         fprintf(stderr, "Loading weights...\n");
-    if (vox_encoder_load(&ctx->encoder, sf) != 0) {
-        fprintf(stderr, "vox_load: failed to load encoder\n");
-        vox_free(ctx);
-        return NULL;
-    }
 
-    if (vox_adapter_load(&ctx->adapter, sf) != 0) {
-        fprintf(stderr, "vox_load: failed to load adapter\n");
-        vox_free(ctx);
-        return NULL;
-    }
-
-    if (vox_decoder_load(&ctx->decoder, sf) != 0) {
-        fprintf(stderr, "vox_load: failed to load decoder\n");
-        vox_free(ctx);
-        return NULL;
+    if (ctx->use_q4) {
+        if (vox_encoder_load_q4(&ctx->encoder, q4f, sf) != 0) {
+            fprintf(stderr, "vox_load: failed to load encoder (q4)\n");
+            vox_free(ctx);
+            return NULL;
+        }
+        if (vox_adapter_load_q4(&ctx->adapter, q4f) != 0) {
+            fprintf(stderr, "vox_load: failed to load adapter (q4)\n");
+            vox_free(ctx);
+            return NULL;
+        }
+        if (vox_decoder_load_q4(&ctx->decoder, q4f, sf) != 0) {
+            fprintf(stderr, "vox_load: failed to load decoder (q4)\n");
+            vox_free(ctx);
+            return NULL;
+        }
+    } else {
+        if (vox_encoder_load(&ctx->encoder, sf) != 0) {
+            fprintf(stderr, "vox_load: failed to load encoder\n");
+            vox_free(ctx);
+            return NULL;
+        }
+        if (vox_adapter_load(&ctx->adapter, sf) != 0) {
+            fprintf(stderr, "vox_load: failed to load adapter\n");
+            vox_free(ctx);
+            return NULL;
+        }
+        if (vox_decoder_load(&ctx->decoder, sf) != 0) {
+            fprintf(stderr, "vox_load: failed to load decoder\n");
+            vox_free(ctx);
+            return NULL;
+        }
     }
 
     /* Precompute time conditioning for the decoder (t_cond + per-layer ada_scale). */
@@ -344,6 +389,9 @@ void vox_free(vox_ctx_t *ctx) {
     if (ctx->safetensors) {
         safetensors_close((safetensors_file_t *)ctx->safetensors);
     }
+    if (ctx->q4file) {
+        vox_q4_close((vox_q4_file_t *)ctx->q4file);
+    }
 
     free(ctx);
 }
@@ -404,6 +452,14 @@ static void tok_embed_bf16_to_f32(float *dst, const uint16_t *tok_emb_bf16,
         uint32_t f32_bits = ((uint32_t)src[i]) << 16;
         memcpy(&dst[i], &f32_bits, sizeof(float));
     }
+}
+
+/* Dequantize a single token embedding row from Q4 to f32 */
+static void tok_embed_q4_to_f32(float *dst, const vox_q4_block_t *tok_emb_q4,
+                                 int token_id, int dim) {
+    int n_blocks_per_row = dim / VOX_Q4_BLOCK_SIZE;
+    const vox_q4_block_t *row = tok_emb_q4 + (size_t)token_id * n_blocks_per_row;
+    vox_q4_dequantize(dst, row, n_blocks_per_row);
 }
 
 /* ========================================================================
@@ -970,7 +1026,9 @@ static void stream_run_decoder(vox_stream_t *s) {
     struct timeval t0, t1;
     int dim = VOX_DEC_DIM;
     int prompt_len = 1 + 32 + s->ctx->delay_tokens;
-    uint16_t *tok_emb_bf16 = s->ctx->decoder.tok_embeddings_bf16;
+    uint16_t *tok_emb_bf16          = s->ctx->decoder.tok_embeddings_bf16;
+    vox_q4_block_t *tok_emb_q4      = s->ctx->decoder.tok_embeddings_q4;
+    int use_q4                      = s->ctx->use_q4;
 
     /* Prefill when current adapter can cover the prompt. */
     int cur_adapter = s->total_adapter - s->adapter_pos_offset;
@@ -992,7 +1050,8 @@ static void stream_run_decoder(vox_stream_t *s) {
 
         for (int i = 0; i < prompt_len; i++) {
             int tok = (i == 0) ? TOKEN_BOS : TOKEN_STREAMING_PAD;
-            tok_embed_bf16_to_f32(s->tok_tmp, tok_emb_bf16, tok, dim);
+            if (use_q4) tok_embed_q4_to_f32(s->tok_tmp, tok_emb_q4, tok, dim);
+            else        tok_embed_bf16_to_f32(s->tok_tmp, tok_emb_bf16, tok, dim);
             const float *a = s->adapter_buf + (size_t)i * dim;
             float *dst = prompt_embeds + (size_t)i * dim;
             for (int j = 0; j < dim; j++) dst[j] = a[j] + s->tok_tmp[j];
@@ -1054,7 +1113,8 @@ static void stream_run_decoder(vox_stream_t *s) {
         int invalid_steps = 0;
         int eos_step = 0;
         while (s->gen_pos < s->total_adapter) {
-            tok_embed_bf16_to_f32(s->tok_tmp, tok_emb_bf16, s->prev_token, dim);
+            if (use_q4) tok_embed_q4_to_f32(s->tok_tmp, tok_emb_q4, s->prev_token, dim);
+            else        tok_embed_bf16_to_f32(s->tok_tmp, tok_emb_bf16, s->prev_token, dim);
             int phys_pos = s->gen_pos - s->adapter_pos_offset;
             const float *a = s->adapter_buf + (size_t)phys_pos * dim;
             for (int j = 0; j < dim; j++)
